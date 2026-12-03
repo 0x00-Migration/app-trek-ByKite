@@ -7,7 +7,7 @@
 需要 Bun 1.4.5 和 acdev 1.2.3。克隆仓库时一并拉取子模块：
 
 ```bash
-git clone --recurse-submodules https://github.com/0x00-Migration/app-trek-ByKite.git
+git clone --recurse-submodules --shallow-submodules https://github.com/0x00-Migration/app-trek-ByKite.git
 cd app-trek-ByKite
 bun install --frozen-lockfile
 acdev check --platform linux
