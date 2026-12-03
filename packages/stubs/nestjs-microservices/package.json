@@ -1,0 +1,9 @@
+{
+  "name": "@nestjs/microservices",
+  "version": "0.0.0-stub",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./microservices-module": "./microservices-module.js"
+  }
+}

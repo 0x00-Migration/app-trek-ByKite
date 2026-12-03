@@ -1,0 +1,15 @@
+{
+  "name": "@mikro-orm/sqlite",
+  "version": "7.2.12-bun",
+  "type": "module",
+  "main": "./index.ts",
+  "types": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./better-sqlite3": "./better-sqlite3.ts"
+  },
+  "dependencies": {
+    "@mikro-orm/sql": "^7.2.12",
+    "kysely": "^0.29.9"
+  }
+}

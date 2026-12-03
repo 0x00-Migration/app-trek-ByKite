@@ -1,27 +1,288 @@
 {
   "$schema": "./acde.config.schema.json",
-  // A window app: a plain web page (index.html), with an optional backend in server.ts. System features come from
-  // acde:* modules (import { fs } from 'acde:fs'), granted by capabilities. For editor types write
-  // /// <reference types="@acde/api/app" /> (the app modules; shell modules are only for desktops and their own apps).
   "type": "app",
-  "id": "my-app",
-  "label": "My App",
-  // icon: a freedesktop icon name (application-x-executable, accessories-calculator …) or an .svg / .png in the project (like "icon.svg"),
-  // copied into the package at build time.
-  "icon": "application-x-executable",
-  "entry": "index.html",
-  // capabilities: the system features the app uses. "fs": true gives the app's private folder and the folders the user
-  // picks for it; name public places in fs.roots, and declaring one is what gives the app access to it:
-  // "fs": { "roots": ["documents"] }
-  // (desktop, documents, downloads, music, pictures, videos).
-  "capabilities": {},
-  // optional: capabilities the app can run without; they are not imported statically but taken with
-  // await import('acde:<name>'), which rejects where the platform lacks them.
-  "optional": [],
-  // services: desktop services the app uses (import 'acde:<name>'); not the name of a system module.
+  "id": "trek",
+  "label": "TREK",
+  "icon": "icon.svg",
+  "public": ".dopame-build/public",
+  "entry": "/",
+  "framework": "none",
+  "size": [1280, 820],
+  "multiple": true,
+  "heapMb": 1024,
+  "backend": {
+    "entry": "src/server.ts",
+    "port": 3000,
+    "lifetime": "app",
+    "files": [".dopame-build/runtime"]
+  },
+  "capabilities": {
+    "open": ["trek"]
+  },
+  "optional": ["open"],
   "services": [],
-  // requests: the private requests the app accepts (another app calls open('my-app', { kind: '<name>' }));
-  // schemes: the URL schemes whose links it opens (lower case, without the colon).
-  "requests": [],
-  "schemes": []
+  "requests": ["open-trip"],
+  "schemes": [],
+  "actions": [
+    {
+      "name": "list_trips",
+      "description": "List all trips accessible to the signed-in TREK user.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "archived": {
+            "type": "boolean",
+            "description": "Set true to list archived trips instead of active trips."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": true,
+        "toolRisk": "readOnly"
+      }
+    },
+    {
+      "name": "get_trip_overview",
+      "description": "Fetch full overview of a trip including days, stops, places, budget items, reservations, todos, and packing status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Numeric ID of the trip."
+          }
+        },
+        "required": ["tripId"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": true,
+        "toolRisk": "readOnly"
+      }
+    },
+    {
+      "name": "create_trip",
+      "description": "Create a new trip in TREK with optional dates, day count, description, and currency.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Trip title."
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional trip description."
+          },
+          "startDate": {
+            "type": "string",
+            "description": "Optional start date (YYYY-MM-DD)."
+          },
+          "endDate": {
+            "type": "string",
+            "description": "Optional end date (YYYY-MM-DD)."
+          },
+          "dayCount": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Number of undated days when startDate/endDate are omitted (defaults to 3)."
+          },
+          "currency": {
+            "type": "string",
+            "description": "3-letter ISO currency code such as EUR, USD, JPY, CNY."
+          }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": false,
+        "destructive": false,
+        "toolRisk": "risky"
+      }
+    },
+    {
+      "name": "add_trip_place",
+      "description": "Add a place to a trip and optionally assign it to a specific day number.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": { "type": "integer", "minimum": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "address": { "type": "string" },
+          "lat": { "type": "number" },
+          "lng": { "type": "number" },
+          "notes": { "type": "string" },
+          "dayNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional 1-based day number to immediately schedule the place on."
+          }
+        },
+        "required": ["tripId", "name"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": false,
+        "destructive": false,
+        "toolRisk": "risky"
+      }
+    },
+    {
+      "name": "add_trip_expense",
+      "description": "Record a budget expense item on a trip.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": { "type": "integer", "minimum": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "totalPrice": { "type": "number", "minimum": 0 },
+          "category": {
+            "type": "string",
+            "description": "Category key such as accommodation, food, transport, flights, activities, sightseeing, shopping, other."
+          },
+          "currency": { "type": "string" },
+          "note": { "type": "string" },
+          "expenseDate": { "type": "string" }
+        },
+        "required": ["tripId", "name", "totalPrice"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": false,
+        "destructive": false,
+        "toolRisk": "risky"
+      }
+    },
+    {
+      "name": "add_trip_reservation",
+      "description": "Record a hotel, flight, restaurant, or activity reservation on a trip.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": { "type": "integer", "minimum": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "type": { "type": "string", "description": "Reservation type (hotel, flight, train, restaurant, activity, other)." },
+          "status": { "type": "string", "description": "Booking status (confirmed, pending, cancelled)." },
+          "confirmationNumber": { "type": "string" },
+          "location": { "type": "string" },
+          "reservationTime": { "type": "string" },
+          "notes": { "type": "string" },
+          "dayNumber": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["tripId", "title"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": false,
+        "destructive": false,
+        "toolRisk": "risky"
+      }
+    },
+    {
+      "name": "audit_trip_readiness",
+      "description": "Audit a trip for pre-departure gaps (empty days, missing overnight stays, pending bookings, missing confirmation codes, unlocated places, and budget coverage).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["tripId"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": true,
+        "toolRisk": "readOnly"
+      }
+    },
+    {
+      "name": "export_trip_brief",
+      "description": "Generate a structured Markdown itinerary brief covering schedule, reservations, budget breakdown, unplanned places, and checklist status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": { "type": "integer", "minimum": 1 },
+          "includeSchedule": { "type": "boolean" },
+          "includeReservations": { "type": "boolean" },
+          "includeBudget": { "type": "boolean" },
+          "includeUnplanned": { "type": "boolean" },
+          "includeTodos": { "type": "boolean" }
+        },
+        "required": ["tripId"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": true,
+        "toolRisk": "readOnly"
+      }
+    },
+    {
+      "name": "export_trip_snapshot",
+      "description": "Export a portable trek-trip-snapshot-v1 JSON snapshot of a single trip (days, places, assignments, expenses, reservations, packing, and todos).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["tripId"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": true,
+        "toolRisk": "readOnly"
+      }
+    },
+    {
+      "name": "import_trip_snapshot",
+      "description": "Import a trek-trip-snapshot-v1 JSON snapshot (object or JSON string) as a new persisted trip.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "snapshot": {
+            "description": "Portable trek-trip-snapshot-v1 JSON object or serialized JSON string."
+          },
+          "titleOverride": {
+            "type": "string",
+            "description": "Optional title for the imported trip."
+          }
+        },
+        "required": ["snapshot"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": false,
+        "destructive": false,
+        "toolRisk": "risky"
+      }
+    },
+    {
+      "name": "rebalance_trip_days",
+      "description": "Compute (and optionally apply) a geographically aware multi-day stop distribution plan across a trip's days.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tripId": { "type": "integer", "minimum": 1 },
+          "mode": {
+            "type": "string",
+            "enum": ["assign_unplanned", "rebalance_all"],
+            "description": "assign_unplanned schedules only unscheduled places; rebalance_all redistributes all stops evenly across days."
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "Set true to commit assignments/moves to the trip; false (default) returns a dry-run preview."
+          }
+        },
+        "required": ["tripId"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnly": false,
+        "destructive": false,
+        "toolRisk": "risky"
+      }
+    }
+  ]
 }
