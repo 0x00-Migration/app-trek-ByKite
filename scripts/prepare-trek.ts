@@ -309,7 +309,41 @@ function patchServer(serverDir: string) {
     'auth-public.controller.ts persistent register cookie',
   );
 
-  // 8. Update server/tsconfig.json MCP SDK paths to point to repo root node_modules
+  // 8. Wire instant front-door HTTP/WS handoff so port 3000 accepts connections immediately while NestJS boots
+  replaceExact(
+    path.join(src, 'index.ts'),
+    `  if (HOST) server.listen(PORT, HOST, onListen);\n  else server.listen(PORT, onListen);`,
+    `  const attach = (globalThis as unknown as { __DOPAME_ATTACH_NEST_SERVER__?: (inner: http.Server, cb: () => void) => http.Server }).__DOPAME_ATTACH_NEST_SERVER__;\n  if (typeof attach === 'function') {\n    server = attach(server, onListen);\n  } else if (HOST) {\n    server.listen(PORT, HOST, onListen);\n  } else {\n    server.listen(PORT, onListen);\n  }`,
+    'index.ts attach to front-door server',
+  );
+  replaceExact(
+    path.join(src, 'index.ts'),
+    `bootstrap().catch((err) => {\n  console.error('Fatal: failed to bootstrap server', err);\n  process.exit(1);\n});`,
+    `bootstrap().catch((err) => {\n  (globalThis as unknown as { __DOPAME_BOOT_ERROR__?: (e: unknown) => void }).__DOPAME_BOOT_ERROR__?.(err);\n  console.error('Fatal: failed to bootstrap server', err);\n  process.exit(1);\n});`,
+    'index.ts propagate boot error to front-door server',
+  );
+
+  // 9. Relay realtime WS broadcasts across sibling backend processes sharing ACDE_APP_DATA
+  replaceExact(
+    path.join(src, 'nest', 'realtime', 'ws-state.ts'),
+    `export function setServer(server: WebSocketServer | null): void {\n  wss = server;\n}`,
+    `type TrekWsRelayMsg = {\n  kind: 'trip' | 'user';\n  tripId?: number;\n  eventType?: string;\n  userId?: number;\n  payload: Record<string, unknown>;\n  onlyUserId?: number;\n};\n\nfunction deliverTripLocal(\n  tripId: number,\n  eventType: string,\n  payload: Record<string, unknown>,\n  excludeSid?: number | string,\n  onlyUserId?: number,\n): void {\n  const room = roomsSlot.get().members(tripId);\n  if (!room || room.size === 0) return;\n  const excludeNum = excludeSid ? Number(excludeSid) : null;\n  for (const ws of room) {\n    if (ws.readyState !== 1) continue;\n    if (excludeNum && socketId.get(ws) === excludeNum) continue;\n    if (onlyUserId != null && socketUser.get(ws)?.id !== onlyUserId) continue;\n    ws.send(JSON.stringify({ type: eventType, tripId, ...payload }));\n  }\n}\n\nfunction deliverUserLocal(\n  userId: number,\n  payload: Record<string, unknown>,\n  excludeSid?: number | string,\n): void {\n  if (!wss) return;\n  const excludeNum = excludeSid ? Number(excludeSid) : null;\n  for (const ws of wss.clients) {\n    const tws = ws as TrekWebSocket;\n    if (tws.readyState !== 1) continue;\n    if (excludeNum && socketId.get(tws) === excludeNum) continue;\n    if (socketUser.get(tws)?.id === userId) tws.send(JSON.stringify(payload));\n  }\n}\n\nexport function setServer(server: WebSocketServer | null): void {\n  wss = server;\n  const bus = (globalThis as unknown as {\n    __DOPAME_TREK_WS_BUS__?: {\n      registerDeliver: (fn: (msg: TrekWsRelayMsg) => void) => void;\n    };\n  }).__DOPAME_TREK_WS_BUS__;\n  if (server && bus) {\n    bus.registerDeliver((msg) => {\n      if (msg.kind === 'trip' && msg.tripId != null && msg.eventType) {\n        deliverTripLocal(msg.tripId, msg.eventType, msg.payload, undefined, msg.onlyUserId);\n      } else if (msg.kind === 'user' && msg.userId != null) {\n        deliverUserLocal(msg.userId, msg.payload);\n      }\n    });\n  }\n}`,
+    'ws-state.ts register cross-process relay receiver',
+  );
+  replaceExact(
+    path.join(src, 'nest', 'realtime', 'ws-state.ts'),
+    `  if (!eventType.startsWith('plugin:')) emitPluginEvent(tripId, eventType, pluginEventMeta(eventType, payload));\n  const room = roomsSlot.get().members(tripId);\n  if (!room || room.size === 0) return;\n\n  const excludeNum = excludeSid ? Number(excludeSid) : null;\n\n  for (const ws of room) {\n    if (ws.readyState !== 1) continue; // WebSocket.OPEN === 1\n    if (excludeNum && socketId.get(ws) === excludeNum) continue;\n    if (onlyUserId != null && socketUser.get(ws)?.id !== onlyUserId) continue;\n    ws.send(JSON.stringify({ type: eventType, tripId, ...payload }));\n  }`,
+    `  if (!eventType.startsWith('plugin:')) emitPluginEvent(tripId, eventType, pluginEventMeta(eventType, payload));\n  deliverTripLocal(tripId, eventType, payload, excludeSid, onlyUserId);\n  (globalThis as unknown as {\n    __DOPAME_TREK_WS_BUS__?: { publish: (msg: TrekWsRelayMsg) => void };\n  }).__DOPAME_TREK_WS_BUS__?.publish({\n    kind: 'trip',\n    tripId,\n    eventType,\n    payload,\n    onlyUserId,\n  });`,
+    'ws-state.ts publish trip broadcast across processes',
+  );
+  replaceExact(
+    path.join(src, 'nest', 'realtime', 'ws-state.ts'),
+    `export function broadcastToUser(userId: number, payload: Record<string, unknown>, excludeSid?: number | string): void {\n  if (!wss) return;\n  const excludeNum = excludeSid ? Number(excludeSid) : null;\n  for (const ws of wss.clients) {\n    const tws = ws as TrekWebSocket;\n    if (tws.readyState !== 1) continue;\n    if (excludeNum && socketId.get(tws) === excludeNum) continue;\n    if (socketUser.get(tws)?.id === userId) tws.send(JSON.stringify(payload));\n  }\n}`,
+    `export function broadcastToUser(userId: number, payload: Record<string, unknown>, excludeSid?: number | string): void {\n  deliverUserLocal(userId, payload, excludeSid);\n  (globalThis as unknown as {\n    __DOPAME_TREK_WS_BUS__?: { publish: (msg: TrekWsRelayMsg) => void };\n  }).__DOPAME_TREK_WS_BUS__?.publish({\n    kind: 'user',\n    userId,\n    payload,\n  });\n}`,
+    'ws-state.ts publish user broadcast across processes',
+  );
+
+  // 10. Update server/tsconfig.json MCP SDK paths to point to repo root node_modules
   const relNodeModules = path.relative(serverDir, NODE_MODULES).split(path.sep).join('/');
   const tsconfigPath = path.join(serverDir, 'tsconfig.json');
   replaceAllExact(tsconfigPath, '../node_modules/', `${relNodeModules}/`, 'server/tsconfig.json node_modules paths');
@@ -486,6 +520,134 @@ function patchClient(clientDir: string) {
     `        {onSettings && (\n          // The same pill as the trip's own beside it, so the two read as one pair.\n          <button\n            type="button"\n            onClick={onSettings}\n            className="inline-flex flex-none items-center gap-1.5 rounded-full bg-surface-card py-1 ps-2 pe-3 text-content shadow-sm ring-1 ring-inset ring-edge-faint transition-colors hover:bg-surface-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"\n          >\n            <Settings className="h-4 w-4 flex-none text-content-muted" aria-hidden="true" />\n            <span className="text-caption font-semibold">{t('trip.settings.title')}</span>\n          </button>\n        )}\n        {user && <DopameNavbarTools tripId={tripId} tripTitle={tripTitle} />}\n      </div>`,
     'Navbar.tsx mount DopameNavbarTools',
   );
+
+  // 8. Eliminate multi-hundred-pixel animated blur layers that cause 3+ GiB memory growth
+  //    and UI freezes under Dopame OS's CPU software renderer (ACDE_RENDER=cpu).
+  replaceExact(
+    path.join(clientDir, 'src', 'pages', 'LoginPage.tsx'),
+    `          .takeoff-aurora {
+            position: absolute;
+            border-radius: 50%;
+            filter: blur(110px);
+            opacity: 0;
+          }
+          .takeoff-aurora-a {
+            width: 46vw; height: 46vw; top: -8%; left: 4%;
+            background: radial-gradient(circle, rgba(79,70,229,0.55) 0%, rgba(79,70,229,0) 70%);
+            animation: takeoffGlow 2600ms ease-out forwards;
+          }
+          .takeoff-aurora-b {
+            width: 38vw; height: 38vw; bottom: -10%; right: 6%;
+            background: radial-gradient(circle, rgba(6,182,212,0.4) 0%, rgba(6,182,212,0) 72%);
+            animation: takeoffGlow 2600ms ease-out 220ms forwards;
+          }`,
+    `          .takeoff-aurora {
+            position: absolute;
+            border-radius: 50%;
+            opacity: 0.72;
+          }
+          .takeoff-aurora-a {
+            width: 46vw; height: 46vw; top: -8%; left: 4%;
+            background: radial-gradient(circle, rgba(79,70,229,0.42) 0%, rgba(79,70,229,0) 70%);
+          }
+          .takeoff-aurora-b {
+            width: 38vw; height: 38vw; bottom: -10%; right: 6%;
+            background: radial-gradient(circle, rgba(6,182,212,0.34) 0%, rgba(6,182,212,0) 72%);
+          }`,
+    'LoginPage.tsx remove takeoff blur(110px)',
+  );
+  replaceExact(
+    path.join(clientDir, 'src', 'pages', 'LoginPage.tsx'),
+    `            filter: drop-shadow(0 2px 12px rgba(4,8,20,0.6)) drop-shadow(0 0 40px rgba(4,8,20,0.5));`,
+    `            filter: none;`,
+    'LoginPage.tsx remove takeoff double drop-shadow',
+  );
+  replaceExact(
+    path.join(clientDir, 'src', 'pages', 'LoginPage.tsx'),
+    `        .login-aurora {
+          position: absolute;
+          border-radius: 50%;
+          filter: blur(90px);
+          will-change: transform;
+        }
+        .login-aurora-a {
+          width: 620px; height: 620px; top: -12%; left: -14%;
+          background: radial-gradient(circle, rgba(79,70,229,0.55) 0%, rgba(79,70,229,0) 68%);
+          animation: auroraA 34s ease-in-out infinite;
+        }
+        .login-aurora-b {
+          width: 520px; height: 520px; bottom: -16%; right: -10%;
+          background: radial-gradient(circle, rgba(6,182,212,0.4) 0%, rgba(6,182,212,0) 70%);
+          animation: auroraB 44s ease-in-out infinite;
+        }
+        .login-aurora-c {
+          width: 460px; height: 460px; top: 42%; left: 34%;
+          background: radial-gradient(circle, rgba(168,85,247,0.32) 0%, rgba(168,85,247,0) 72%);
+          animation: auroraC 52s ease-in-out infinite;
+        }`,
+    `        .login-aurora {
+          position: absolute;
+          border-radius: 50%;
+          pointer-events: none;
+        }
+        .login-aurora-a {
+          width: 620px; height: 620px; top: -12%; left: -14%;
+          background: radial-gradient(circle, rgba(79,70,229,0.42) 0%, rgba(79,70,229,0) 68%);
+        }
+        .login-aurora-b {
+          width: 520px; height: 520px; bottom: -16%; right: -10%;
+          background: radial-gradient(circle, rgba(6,182,212,0.32) 0%, rgba(6,182,212,0) 70%);
+        }
+        .login-aurora-c {
+          width: 460px; height: 460px; top: 42%; left: 34%;
+          background: radial-gradient(circle, rgba(168,85,247,0.26) 0%, rgba(168,85,247,0) 72%);
+        }`,
+    'LoginPage.tsx remove login-aurora blur(90px) and infinite keyframes',
+  );
+  replaceExact(
+    path.join(clientDir, 'src', 'pages', 'LoginPage.tsx'),
+    `        .login-star { animation: twinkle 3s ease-in-out infinite; }`,
+    `        .login-star { opacity: 0.35; }`,
+    'LoginPage.tsx disable infinite star twinkle',
+  );
+  replaceExact(
+    path.join(clientDir, 'src', 'components', 'shared', 'TripLoadingSplash.tsx'),
+    `  animation: m-splash-drift 30s ease-in-out infinite alternate;\n  will-change: background-position;`,
+    `  animation: none;`,
+    'TripLoadingSplash.tsx disable drift animation',
+  );
+  replaceExact(
+    path.join(clientDir, 'src', 'components', 'shared', 'TripLoadingSplash.tsx'),
+    `  filter: blur(46px) hue-rotate(0deg);\n  mix-blend-mode: soft-light;\n  animation: m-splash-hue 26s ease-in-out infinite alternate;\n  will-change: filter;`,
+    `  mix-blend-mode: soft-light;\n  opacity: 0.55;`,
+    'TripLoadingSplash.tsx remove blur(46px) and hue animation',
+  );
+  replaceExact(
+    path.join(clientDir, 'src', 'components', 'shared', 'TripLoadingSplash.tsx'),
+    `  background: rgba(255, 255, 255, 0.55);\n  border: 1px solid rgba(255, 255, 255, 0.6);\n  box-shadow:\n    0 24px 70px -26px rgba(60, 48, 96, 0.38),\n    0 2px 8px -4px rgba(60, 48, 96, 0.20),\n    inset 0 1px 0 rgba(255, 255, 255, 0.75);\n  backdrop-filter: blur(30px) saturate(1.7);\n  -webkit-backdrop-filter: blur(30px) saturate(1.7);`,
+    `  background: rgba(255, 255, 255, 0.92);\n  border: 1px solid rgba(255, 255, 255, 0.75);\n  box-shadow:\n    0 20px 48px -24px rgba(60, 48, 96, 0.32),\n    0 2px 8px -4px rgba(60, 48, 96, 0.16);`,
+    'TripLoadingSplash.tsx replace heavy card backdrop blur',
+  );
+  replaceExact(
+    path.join(clientDir, 'src', 'components', 'shared', 'TripLoadingSplash.tsx'),
+    `  background: rgba(26, 24, 34, 0.52);`,
+    `  background: rgba(26, 24, 34, 0.92);`,
+    'TripLoadingSplash.tsx dark card solid surface',
+  );
+  // Render LoginWorld as a crisp static dot map and skip work when 0x0 hidden;
+  // perpetual 60fps 2D-canvas drawImage + radial-gradient loops leak ~50 MB/s under ACDE_RENDER=cpu (vello_cpu).
+  replaceExact(
+    path.join(clientDir, 'src', 'pages', 'login', 'LoginWorld.tsx'),
+    `    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;`,
+    `    const reduced = true;`,
+    'LoginWorld.tsx static single-frame render for CPU renderer stability',
+  );
+  replaceExact(
+    path.join(clientDir, 'src', 'pages', 'login', 'LoginWorld.tsx'),
+    `    function resize() {\n      const rect = canvas!.getBoundingClientRect();\n      dpr = Math.min(window.devicePixelRatio || 1, 2);\n      width = rect.width;\n      height = rect.height;\n      canvas!.width = Math.max(1, Math.floor(width * dpr));\n      canvas!.height = Math.max(1, Math.floor(height * dpr));\n      ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);\n      buildMap();\n    }`,
+    `    function resize() {\n      const rect = canvas!.getBoundingClientRect();\n      dpr = Math.min(window.devicePixelRatio || 1, 2);\n      width = rect.width;\n      height = rect.height;\n      if (width < 2 || height < 2) {\n        mapLayer = null;\n        return;\n      }\n      canvas!.width = Math.max(1, Math.floor(width * dpr));\n      canvas!.height = Math.max(1, Math.floor(height * dpr));\n      ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);\n      buildMap();\n      if (mapLayer) {\n        ctx!.clearRect(0, 0, width, height);\n        ctx!.drawImage(mapLayer, 0, 0, width, height);\n      }\n    }`,
+    'LoginWorld.tsx skip 0x0 offscreen canvas work and repaint static map on resize',
+  );
 }
 
 async function bundleWorkers(serverDistDir: string, workersOutDir: string) {
@@ -591,8 +753,84 @@ async function main() {
   fs.cpSync(path.join(UPSTREAM, 'wiki'), path.join(RUNTIME, 'wiki'), { recursive: true });
 
   await bundleWorkers(path.join(BUILD, 'server-dist'), path.join(RUNTIME, 'workers'));
+  await bundleNestServer(path.join(BUILD, 'server-dist'), RUNTIME);
+  buildTemplateDatabase(path.join(BUILD, 'server-dist'), RUNTIME);
 
   log('TREK build artifacts ready at .dopame-build/.');
+}
+
+async function bundleNestServer(serverDistDir: string, runtimeDir: string) {
+  const entry = path.join(serverDistDir, 'index.js');
+  const result = await Bun.build({
+    entrypoints: [entry],
+    outdir: runtimeDir,
+    naming: 'trek-nest.cjs',
+    target: 'node',
+    format: 'cjs',
+    minify: {
+      whitespace: true,
+      syntax: true,
+      identifiers: false,
+    },
+    external: ['@napi-rs/canvas'],
+  });
+  if (!result.success) {
+    throw new Error(
+      `Failed bundling NestJS server: ${result.logs.map((l) => l.message).join('\n')}`,
+    );
+  }
+  const outPath = path.join(runtimeDir, 'trek-nest.cjs');
+  const sizeMb = (fs.statSync(outPath).size / (1024 * 1024)).toFixed(2);
+  log(`Bundled lazy-loaded NestJS server trek-nest.cjs (${sizeMb} MB).`);
+}
+
+function buildTemplateDatabase(serverDistDir: string, runtimeDir: string) {
+  const tmpData = path.join(WORK, 'template-db-gen');
+  fs.rmSync(tmpData, { recursive: true, force: true });
+  fs.mkdirSync(path.join(tmpData, 'data', 'logs'), { recursive: true });
+  fs.mkdirSync(path.join(tmpData, 'data', 'tmp'), { recursive: true });
+  const script = `
+    require('reflect-metadata');
+    const path = require('node:path');
+    const { MikroORM } = require('@mikro-orm/core');
+    const { resolveEngine, buildOrmConfig } = require(path.join(process.env.SERVER_DIST, 'db/engine/index.js'));
+    const { getRawConnection, closeDb } = require(path.join(process.env.SERVER_DIST, 'db/database.js'));
+    (async () => {
+      const engine = resolveEngine();
+      const orm = await MikroORM.init(buildOrmConfig(engine));
+      engine.open(orm, async () => {});
+      await engine.schemaBootstrap(orm, { snapshot: false });
+      const raw = getRawConnection();
+      const userCount = raw.prepare('SELECT COUNT(*) AS c FROM users').get().c;
+      if (userCount !== 0) throw new Error('Template DB unexpectedly contains users: ' + userCount);
+      raw.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;');
+      await orm.close(true);
+      closeDb();
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+  `;
+  log('Pre-migrating empty SQLite template database...');
+  run(process.execPath, ['-e', script], ROOT, {
+    NODE_ENV: 'production',
+    LOG_LEVEL: 'error',
+    ACDE_APP_DATA: tmpData,
+    SERVER_DIST: serverDistDir,
+    TREK_ASSETS_DIR: path.join(runtimeDir, 'assets'),
+    TREK_PUBLIC_DIR: path.join(runtimeDir, 'public'),
+    TREK_WIKI_DIR: path.join(runtimeDir, 'wiki'),
+    TREK_WORKERS_DIR: path.join(runtimeDir, 'workers'),
+  });
+  const srcDb = path.join(tmpData, 'data', 'travel.db');
+  const destDb = path.join(runtimeDir, 'template-travel.db');
+  if (!fs.existsSync(srcDb)) {
+    throw new Error('[prepare-trek] Failed to generate pre-migrated template-travel.db');
+  }
+  fs.copyFileSync(srcDb, destDb);
+  fs.rmSync(tmpData, { recursive: true, force: true });
+  const sizeKb = Math.round(fs.statSync(destDb).size / 1024);
+  log(`Generated clean pre-migrated template-travel.db (${sizeKb} KB).`);
 }
 
 main().catch((err) => {
