@@ -400,7 +400,13 @@ function patchClient(clientDir: string) {
     'useJourneySettings.ts remove window.confirm',
   );
 
-  // 4. Desktop session persistence & clean console on unauthenticated boot
+  // 4. Desktop session persistence, cold-boot API timeout headroom, & clean console on unauthenticated boot
+  replaceExact(
+    path.join(clientDir, 'src', 'api', 'client.ts'),
+    `export const apiClient: AxiosInstance = axios.create({\n  baseURL: '/api',\n  withCredentials: true,\n  timeout: 8000,`,
+    `export const apiClient: AxiosInstance = axios.create({\n  baseURL: '/api',\n  withCredentials: true,\n  timeout: 30000,`,
+    'api/client.ts increase default timeout for cold-boot queue',
+  );
   replaceExact(
     path.join(clientDir, 'src', 'pages', 'login', 'useLogin.ts'),
     `  const [rememberMe, setRememberMe] = useState<boolean>(isNativeApp)`,
@@ -780,6 +786,16 @@ async function bundleNestServer(serverDistDir: string, runtimeDir: string) {
     );
   }
   const outPath = path.join(runtimeDir, 'trek-nest.cjs');
+  // Prevent pdf-parse's bundled pdfjs-dist from calling dynamic createRequire()("@napi-rs/canvas")
+  // at module load time: without node_modules in .acde/backend, Bun auto-install would attempt to
+  // download @napi-rs/canvas from npm on every cold launch (~30s stall or offline crash).
+  // DOMMatrix/ImageData/Path2D are polyfilled in src/server.ts before trek-nest.cjs loads.
+  const bundleSrc = fs.readFileSync(outPath, 'utf8');
+  const canvasRequireTarget = 'try{t=e("@napi-rs/canvas")}';
+  if (!bundleSrc.includes(canvasRequireTarget)) {
+    throw new Error('[prepare-trek] Expected pdf-parse @napi-rs/canvas require target not found in trek-nest.cjs');
+  }
+  fs.writeFileSync(outPath, bundleSrc.replace(canvasRequireTarget, 'try{t=void 0}'), 'utf8');
   const sizeMb = (fs.statSync(outPath).size / (1024 * 1024)).toFixed(2);
   log(`Bundled lazy-loaded NestJS server trek-nest.cjs (${sizeMb} MB).`);
 }

@@ -197,7 +197,111 @@ let bootError: Error | null = null;
 const pendingRequests: Array<{ req: http.IncomingMessage; res: http.ServerResponse }> = [];
 const pendingUpgrades: Array<{ req: http.IncomingMessage; socket: Duplex; head: Buffer }> = [];
 
+// Pre-read SPA shell so GET / and SPA routes can be served immediately while NestJS finishes booting,
+// letting the renderer parse the client bundle and register acde:actions in parallel with backend init.
+const spaIndexPath = path.join(runtimeRoot, 'public', 'index.html');
+const spaIndexHtml = fs.existsSync(spaIndexPath) ? fs.readFileSync(spaIndexPath) : null;
+
+function isEarlySpaDocumentRequest(req: http.IncomingMessage, rawUrl: string): boolean {
+  if (!spaIndexHtml || req.method !== 'GET') return false;
+  const pathname = rawUrl.split('?')[0] || '/';
+  if (
+    pathname.startsWith('/api/') ||
+    pathname === '/api' ||
+    pathname.startsWith('/ws') ||
+    pathname.startsWith('/uploads/') ||
+    pathname.startsWith('/mcp') ||
+    pathname.startsWith('/oauth/') ||
+    pathname.startsWith('/.well-known/')
+  ) {
+    return false;
+  }
+  const accept = String(req.headers.accept || '');
+  return pathname === '/' || pathname === '/index.html' || accept.includes('text/html');
+}
+
+function ensureCanvasGlobals() {
+  const gObj = globalThis as Record<string, unknown>;
+  if (typeof gObj.DOMMatrix !== 'function') {
+    gObj.DOMMatrix = class DOMMatrix {
+      a = 1;
+      b = 0;
+      c = 0;
+      d = 1;
+      e = 0;
+      f = 0;
+      m11 = 1;
+      m12 = 0;
+      m21 = 0;
+      m22 = 1;
+      m41 = 0;
+      m42 = 0;
+      is2D = true;
+      constructor(init?: number[] | Float32Array | Float64Array) {
+        if (init && init.length >= 6) {
+          this.a = this.m11 = Number(init[0]) || 0;
+          this.b = this.m12 = Number(init[1]) || 0;
+          this.c = this.m21 = Number(init[2]) || 0;
+          this.d = this.m22 = Number(init[3]) || 0;
+          this.e = this.m41 = Number(init[4]) || 0;
+          this.f = this.m42 = Number(init[5]) || 0;
+        }
+      }
+      multiply(other?: { a?: number; b?: number; c?: number; d?: number; e?: number; f?: number }) {
+        const o = other ?? {};
+        const oa = o.a ?? 1;
+        const ob = o.b ?? 0;
+        const oc = o.c ?? 0;
+        const od = o.d ?? 1;
+        const oe = o.e ?? 0;
+        const of_ = o.f ?? 0;
+        return new (gObj.DOMMatrix as new (v: number[]) => unknown)([
+          this.a * oa + this.c * ob,
+          this.b * oa + this.d * ob,
+          this.a * oc + this.c * od,
+          this.b * oc + this.d * od,
+          this.a * oe + this.c * of_ + this.e,
+          this.b * oe + this.d * of_ + this.f,
+        ]);
+      }
+    };
+  }
+  if (typeof gObj.ImageData !== 'function') {
+    gObj.ImageData = class ImageData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(dataOrWidth: Uint8ClampedArray | number, widthOrHeight: number, height?: number) {
+        if (typeof dataOrWidth === 'number') {
+          this.width = dataOrWidth;
+          this.height = widthOrHeight;
+          this.data = new Uint8ClampedArray(this.width * this.height * 4);
+        } else {
+          this.data = dataOrWidth;
+          this.width = widthOrHeight;
+          this.height = height ?? Math.floor(dataOrWidth.length / (widthOrHeight * 4));
+        }
+      }
+    };
+  }
+  if (typeof gObj.Path2D !== 'function') {
+    gObj.Path2D = class Path2D {
+      addPath() {}
+      closePath() {}
+      moveTo() {}
+      lineTo() {}
+      bezierCurveTo() {}
+      quadraticCurveTo() {}
+      arc() {}
+      arcTo() {}
+      ellipse() {}
+      rect() {}
+    };
+  }
+}
+
 function startNestBoot() {
+  ensureCanvasGlobals();
   const nestBundlePath = path.join(runtimeRoot, 'trek-nest.cjs');
   const nestUrl = pathToFileURL(nestBundlePath).href;
   void import(nestUrl).catch((err) => {
@@ -237,7 +341,16 @@ const frontServer = http.createServer((req, res) => {
     return;
   }
 
-  // Queue initial HTTP requests (including GET /) and flush them directly to NestJS as soon as it attaches (~1-2s),
+  if (isEarlySpaDocumentRequest(req, rawUrl)) {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(spaIndexHtml);
+    return;
+  }
+
+  // Queue initial API/data requests and flush them directly to NestJS as soon as it attaches,
   // avoiding any full-page reload that would cause acdes to recycle the backend process.
   const entry = { req, res };
   pendingRequests.push(entry);
